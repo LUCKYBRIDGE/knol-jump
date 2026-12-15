@@ -928,7 +928,7 @@ const buildObstacleSpatialIndex = (list, cellSize = OBSTACLE_CELL_SIZE) => {
       }
     }
   });
-  return { cellSize: safeCell, buckets };
+  return { cellSize: safeCell, buckets, ranges: new Map() };
 };
 
 const getObstacleList = (obstacles) => (
@@ -949,6 +949,11 @@ const getObstacleCandidates = (obstacles, x1, y1, x2, y2) => {
   const maxCx = Math.floor((safeX2 - EPS) / index.cellSize);
   const minCy = Math.floor(safeY1 / index.cellSize);
   const maxCy = Math.floor((safeY2 - EPS) / index.cellSize);
+  // A map index is immutable. Nearby foot probes often revisit the same cells.
+  const cache = index.ranges;
+  const range = cache && [minCx,minCy,maxCx,maxCy].join(':');
+  const cached = cache?.get(range);
+  if (cached) return cached;
   const hitIndices = new Set();
   for (let cx = minCx; cx <= maxCx; cx += 1) {
     for (let cy = minCy; cy <= maxCy; cy += 1) {
@@ -958,12 +963,15 @@ const getObstacleCandidates = (obstacles, x1, y1, x2, y2) => {
       bucket.forEach((idx) => hitIndices.add(idx));
     }
   }
-  if (!hitIndices.size) return [];
   const candidates = [];
   hitIndices.forEach((idx) => {
     const box = list[idx];
     if (box) candidates.push(box);
   });
+  if (cache && candidates.length <= 1024) {
+    if (cache.size >= 64) cache.delete(cache.keys().next().value);
+    cache.set(range, candidates);
+  }
   return candidates;
 };
 
@@ -1232,7 +1240,20 @@ const rememberGroundSnapCache = (cache, key, value) => {
   return value;
 };
 
+// Strict AABB overlap is sufficient for two unrotated rectangles. The generic
+// polygon test misses coincident edges when neither polygon has an interior vertex.
 const collidesAt = (x, y, width, height, obstacles, playerHitboxPolygon = null) => {
+  if (!playerHitboxPolygon) {
+    const boxes = getObstacleCandidates(obstacles, x, y, x + width, y + height);
+    let rect;
+    for (const box of boxes) {
+      if (!hasAabbOverlap(x,y,width,height,box)) continue;
+      if (box.axisAligned) return true;
+      rect ||= rectToPolygon(x,y,width,height);
+      if (polygonsIntersect(rect,box.points)) return true;
+    }
+    return false;
+  }
   const playerPoly = buildPlayerPolygonAt(x, y, width, height, playerHitboxPolygon);
   const playerBounds = getPolygonBounds(playerPoly) || { x1: x, y1: y, x2: x + width, y2: y + height, w: width, h: height };
   const candidates = getObstacleCandidates(
@@ -1284,7 +1305,8 @@ const findGroundSnapTopY = (x, y, width, height, obstacles, options = {}) => {
       queryTopYMax + 8
     );
     for (const box of candidates) {
-      if (sampleX < box.x1 - EPS || sampleX > box.x2 + EPS) continue;
+      if (sampleX < box.x1 - EPS || sampleX > box.x2 + EPS ||
+          box.y2 < queryTopYMin || box.y1 > queryTopYMax) continue;
       const topHit = getPolygonTopHitAtX(box.points, sampleX, box.edgeSlip, {
         maxAbsSlope,
         endpointMarginPx,
@@ -1518,7 +1540,27 @@ const detectGroundSupportShared = (playerState, metrics, obstacles, options = {}
   return bestTopY + height;
 };
 
+// Split only the displacement. Never re-run input, jump counters or gravity.
+const motionSlices = (distance, extent) =>
+  Math.min(64, Math.max(1, Math.ceil(Math.abs(distance) / Math.max(0.5, extent * 0.5))));
+
 const resolveHorizontalShared = (playerState, nextX, metrics, obstacles, options = {}) => {
+  const dx = nextX - playerState.x;
+  const n = motionSlices(dx, metrics.width);
+  if (n === 1) return horizontalSlice(playerState,nextX,metrics,obstacles,options);
+  const cursor = { ...playerState };
+  let stepped = false;
+  for (let i = 1; i <= n; i++) {
+    const target = i === n ? nextX : playerState.x + dx * i / n;
+    const hit = horizontalSlice(cursor,target,metrics,obstacles,options);
+    stepped ||= hit.stepped;
+    if (hit.blocked || i === n) return { ...hit, stepped };
+    cursor.x = hit.x;
+    cursor.y = hit.y;
+  }
+};
+
+const horizontalSlice = (playerState, nextX, metrics, obstacles, options) => {
   const width = metrics.width;
   const height = metrics.height;
   const y = playerState.y;
@@ -1648,6 +1690,19 @@ const resolveHorizontalShared = (playerState, nextX, metrics, obstacles, options
 };
 
 const resolveVerticalShared = (playerState, nextY, metrics, obstacles, options = {}) => {
+  const dy = nextY - playerState.y;
+  const n = motionSlices(dy, metrics.height);
+  if (n === 1) return verticalSlice(playerState,nextY,metrics,obstacles,options);
+  const cursor = { ...playerState };
+  for (let i = 1; i <= n; i++) {
+    const target = i === n ? nextY : playerState.y + dy * i / n;
+    const hit = verticalSlice(cursor,target,metrics,obstacles,options);
+    if (hit.landed || hit.hitCeiling || i === n) return hit;
+    cursor.y = hit.y;
+  }
+};
+
+const verticalSlice = (playerState, nextY, metrics, obstacles, options) => {
   const width = metrics.width;
   const height = metrics.height;
   const x = playerState.x;
@@ -1759,6 +1814,10 @@ export const jumpmapCollectObstacleBounds = ({ objects, localPointToWorld } = {}
       const ys = corners.map((p) => p.y);
       bounds.push({
         points: corners,
+        axisAligned: corners.every((a,i) => {
+          const b = corners[(i+1)%4];
+          return a.x === b.x || a.y === b.y;
+        }),
         topEdges: buildObstacleTopEdges(corners),
         surfaceKind,
         x1: Math.min(...xs),
@@ -2249,17 +2308,12 @@ const runJumpmapStepPlayerStateShared = (firstArg) => {
     metrics,
     jumpPreflightResult
   });
-  const jumpStateMutationResult = applyJumpmapJumpStateMutation({
+  applyJumpmapJumpStateMutation({
     playerState,
     physics: firstArg.physics,
     jumpPreflightResult
   });
-  restoreJumpmapStepJumpQueueShadow({
-    playerState,
-    shadow: jumpQueueShadow,
-    overrideJumpQueued: jumpStateMutationResult.applied ? false : undefined
-  });
-
+  // The shared tick owns this input. Rejected third jumps must not replay on landing.
   applyJumpmapVerticalVelocityMode({
     playerState,
     physics: firstArg.physics
@@ -2340,6 +2394,10 @@ const runJumpmapStepPlayerStateShared = (firstArg) => {
     dt: safeDt,
     playerHitboxPolygon: normalizedPlayerHitboxPolygon
   });
+  // Clamp exactly once at the apex, then allow the next tick to fall.
+  if (playerState.jumping && verticalPreflight.nextY <= playerState.jumpTargetY) {
+    playerState.jumping = false;
+  }
   runJumpmapResolveVerticalBridgeSmokeCheck({
     playerState,
     metrics,
